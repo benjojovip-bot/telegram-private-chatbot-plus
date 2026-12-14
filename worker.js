@@ -560,6 +560,30 @@ function quotedContext(msg) {
 }
 
 async function sendQuotedContext(env, chatId, threadId, msg, label) {
+    // 被引用的是图片/视频/文件等媒体时，把媒体本身复制过去（带引用说明），
+    // 而不是只发一个 [图片] 占位——否则话题里看不到图。
+    const quoted = msg.reply_to_message || msg.external_reply;
+    const hasMedia = quoted && (quoted.photo || quoted.video || quoted.document ||
+        quoted.voice || quoted.audio || quoted.sticker || quoted.animation);
+    if (hasMedia && !msg.quote?.text) {
+        const fromChatId = msg.reply_to_message ? msg.chat.id : quoted.chat?.id;
+        if (fromChatId && quoted.message_id) {
+            const captionText = (quoted.caption || "").trim();
+            const body = {
+                chat_id: chatId,
+                from_chat_id: fromChatId,
+                message_id: quoted.message_id,
+            };
+            // 贴纸不支持 caption，带了会整条复制失败
+            if (!quoted.sticker) {
+                body.caption = captionText ? `${label}\n${captionText}`.slice(0, 1024) : label;
+            }
+            if (threadId) body.message_thread_id = threadId;
+            const res = await tgCall(env, "copyMessage", body);
+            if (res && res.ok) return;
+            // 复制失败（如源消息已删）则落回文字占位
+        }
+    }
     const context = quotedContext(msg);
     if (!context) return;
     const clipped = context.length > 800 ? context.slice(0, 800) + "…" : context;
