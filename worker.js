@@ -520,13 +520,14 @@ async function handlePrivateMessage(msg, env, ctx) {
   if (isBanned) return;
 
   // 转发前内容门：陌生人带链接/@引流/营销词，消息根本不进话题群，直接 ban。
-  // 朋友名单走 env.FRIEND_USERNAMES（逗号分隔），itisok 无 username 按名字豁免。
+  // 朋友名单走 env.FRIEND_USERNAMES（逗号分隔）；无 username 的朋友走 env.FRIEND_NAMES 按显示名豁免。
   {
       const gateText = msg.text || msg.caption || "";
       const friends = (env.FRIEND_USERNAMES || "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
       const uname = ((msg.from || {}).username || "").toLowerCase();
       const dname = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(" ").toLowerCase();
-      const trusted = friends.includes(uname) || dname === "itisok";
+      const friendNames = (env.FRIEND_NAMES || "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
+      const trusted = friends.includes(uname) || friendNames.includes(dname);
       const hasLink = /(https?:\/\/|t\.me\/|@[a-zA-Z0-9_]{4,})/.test(gateText);
       const marketing = /(博彩|刷单|日结兼职|兼职日结|加群赚钱|机场.{0,6}(优惠|折扣|活动|购买)|节点.{0,6}(优惠|购买|订阅链接)|梯子.{0,6}(优惠|购买))/i.test(gateText);
       if (!trusted && (hasLink || marketing)) {
@@ -587,7 +588,7 @@ function quotedContext(msg) {
 async function sendQuotedContext(env, chatId, threadId, msg, label, failNotifyThreadId) {
     // 被引用的是图片/视频/文件等媒体时，把媒体本身复制过去（带引用说明），
     // 而不是只发一个 [图片] 占位——否则话题里看不到图。
-    // 2026-12-15 diego 反馈时好时坏后加固：
+    // 引用媒体时好时坏后加固：
     // 1) 带 msg.quote（选中文字/说明引用）时以前会跳过媒体只发文字，现在媒体照发，引用片段进 caption；
     // 2) copy / file_id 重发遇到超时、限速、5xx 等偶发失败自动重试一次，网络异常不再抛穿整个 webhook；
     // 3) 两条路都失败时，除了文字占位，还在话题里留一条内部提醒带具体报错，不用再去翻 Cloudflare Logs。

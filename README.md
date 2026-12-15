@@ -34,7 +34,7 @@ bot 自动转发给对方。带答题验证防营销号，适合个人客服 / �
    - `SUPERGROUP_ID`：话题群 ID
    - `WEBHOOK_SECRET`：自己生成的随机字符串（选 Secret 类型，必填；
      本地跑 `openssl rand -hex 24` 生成）
-   - `FRIEND_USERNAMES`（可选）：朋友 username 逗号分隔，名单内发链接不拦截
+   - `FRIEND_USERNAMES`（可选）：朋友 username 逗号分隔，名单内发链接不拦截；无 username 的朋友用 `FRIEND_NAMES` 按显示名填，同样逗号分隔
    - `ADMIN_IDS`（可选）：管理员 Telegram ID，多个用逗号分隔
 5. **绑 webhook**：浏览器打开（尖括号换成你的值，不要保留尖括号）：
 
