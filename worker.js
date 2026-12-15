@@ -926,6 +926,30 @@ async function handleAdminReply(msg, env, ctx) {
 
 // ---------------- 验证模块 (纯本地) ----------------
 
+
+// 动态生成题目：固定题库会被营销号背下来/脚本映射，随机数每次不同
+function makeDynamicQuestion() {
+    const kind = secureRandomInt(0, 3);
+    let question, correct;
+    if (kind === 0) {
+        const a = secureRandomInt(11, 89), b = secureRandomInt(11, 89);
+        question = `${a} 加 ${b} 等于几？`; correct = a + b;
+    } else if (kind === 1) {
+        const a = secureRandomInt(30, 99), b = secureRandomInt(11, 29);
+        question = `${a} 减 ${b} 等于几？`; correct = a - b;
+    } else {
+        const a = secureRandomInt(3, 9), b = secureRandomInt(3, 9), c = secureRandomInt(2, 20);
+        question = `${a} 乘以 ${b} 再加 ${c} 等于几？`; correct = a * b + c;
+    }
+    const wrong = new Set();
+    while (wrong.size < 3) {
+        const d = correct + secureRandomInt(-12, 13);
+        if (d !== correct && d >= 0) wrong.add(d);
+    }
+    return { question, correct_answer: String(correct),
+             incorrect_answers: [...wrong].map(String) };
+}
+
 async function sendVerificationChallenge(userId, env, pendingMsgId) {
     // 【修复 #1】检查是否已有进行中的验证
     const existingChallenge = await env.TOPIC_MAP.get(`user_challenge:${userId}`);
@@ -961,6 +985,13 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
         }
     }
 
+    // 答错锁定中：直接拒绝，不发新题
+    const locked = await env.TOPIC_MAP.get(`verify_lock:${userId}`);
+    if (locked) {
+        await tgCall(env, "sendMessage", { chat_id: userId,
+            text: "⚠️ 验证失败次数过多，请稍后再试。" });
+        return;
+    }
     // 验证请求速率限制：仅在需要创建新挑战时检查
     const verifyLimit = await checkRateLimit(userId, env, 'verify', CONFIG.RATE_LIMIT_VERIFY, 300);
     if (!verifyLimit.allowed) {
@@ -972,7 +1003,7 @@ async function sendVerificationChallenge(userId, env, pendingMsgId) {
     }
 
     // 【修复 #9】使用加密安全的随机数
-    const q = LOCAL_QUESTIONS[secureRandomInt(0, LOCAL_QUESTIONS.length)];
+    const q = makeDynamicQuestion();
     const challenge = {
         question: q.question,
         correct: q.correct_answer,
@@ -1162,9 +1193,16 @@ async function handleCallbackQuery(query, env, ctx) {
                 correctIndex: state.answerIndex
             });
 
+            // 答错立即作废本题（防逐个点选项试错），并锁定一段时间
+            await env.TOPIC_MAP.delete(`chal:${verifyId}`);
+            await env.TOPIC_MAP.delete(`user_challenge:${userId}`);
+            const fails = parseInt(await env.TOPIC_MAP.get(`verify_fails:${userId}`) || "0") + 1;
+            await env.TOPIC_MAP.put(`verify_fails:${userId}`, String(fails), { expirationTtl: 86400 });
+            const lockSecs = Math.min(3600, 300 * fails);
+            await env.TOPIC_MAP.put(`verify_lock:${userId}`, "1", { expirationTtl: lockSecs });
             await tgCall(env, "answerCallbackQuery", {
                 callback_query_id: query.id,
-                text: "❌ 答案错误",
+                text: `❌ 答案错误，请 ${Math.ceil(lockSecs / 60)} 分钟后再试`,
                 show_alert: true
             });
         }
