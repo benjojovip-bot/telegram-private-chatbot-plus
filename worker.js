@@ -519,6 +519,31 @@ async function handlePrivateMessage(msg, env, ctx) {
   const isBanned = await env.TOPIC_MAP.get(`banned:${userId}`);
   if (isBanned) return;
 
+  // 转发前内容门：陌生人带链接/@引流/营销词，消息根本不进话题群，直接 ban。
+  // 朋友名单走 env.FRIEND_USERNAMES（逗号分隔），itisok 无 username 按名字豁免。
+  {
+      const gateText = msg.text || msg.caption || "";
+      const friends = (env.FRIEND_USERNAMES || "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
+      const uname = ((msg.from || {}).username || "").toLowerCase();
+      const dname = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(" ").toLowerCase();
+      const trusted = friends.includes(uname) || dname === "itisok";
+      const hasLink = /(https?:\/\/|t\.me\/|@[a-zA-Z0-9_]{4,})/.test(gateText);
+      const marketing = /(博彩|刷单|日结兼职|兼职日结|加群赚钱|机场.{0,6}(优惠|折扣|活动|购买)|节点.{0,6}(优惠|购买|订阅链接)|梯子.{0,6}(优惠|购买))/i.test(gateText);
+      if (!trusted && (hasLink || marketing)) {
+          await env.TOPIC_MAP.put(`banned:${userId}`, "1");
+          // 先发正常话骗开话题再发链接的：把已建的话题一并删掉，不留痕迹
+          const rec = await safeGetJSON(env, key, null);
+          if (rec && rec.thread_id) {
+              await tgCall(env, "deleteForumTopic", {
+                  chat_id: env.SUPERGROUP_ID, message_thread_id: rec.thread_id });
+              await env.TOPIC_MAP.delete(key);
+              await env.TOPIC_MAP.delete(`thread:${rec.thread_id}`);
+          }
+          Logger.info('pre_forward_gate_banned', { userId, uname });
+          return;
+      }
+  }
+
   const verified = await env.TOPIC_MAP.get(`verified:${userId}`);
 
   if (!verified) {
@@ -559,29 +584,83 @@ function quotedContext(msg) {
     return null;
 }
 
-async function sendQuotedContext(env, chatId, threadId, msg, label) {
+async function sendQuotedContext(env, chatId, threadId, msg, label, failNotifyThreadId) {
     // 被引用的是图片/视频/文件等媒体时，把媒体本身复制过去（带引用说明），
     // 而不是只发一个 [图片] 占位——否则话题里看不到图。
+    // 2026-12-15 diego 反馈时好时坏后加固：
+    // 1) 带 msg.quote（选中文字/说明引用）时以前会跳过媒体只发文字，现在媒体照发，引用片段进 caption；
+    // 2) copy / file_id 重发遇到超时、限速、5xx 等偶发失败自动重试一次，网络异常不再抛穿整个 webhook；
+    // 3) 两条路都失败时，除了文字占位，还在话题里留一条内部提醒带具体报错，不用再去翻 Cloudflare Logs。
     const quoted = msg.reply_to_message || msg.external_reply;
     const hasMedia = quoted && (quoted.photo || quoted.video || quoted.document ||
         quoted.voice || quoted.audio || quoted.sticker || quoted.animation);
-    if (hasMedia && !msg.quote?.text) {
+    const errors = [];
+    const safeCall = async (method, body) => {
+        try {
+            return await tgCall(env, method, body);
+        } catch (e) {
+            return { ok: false, description: `network: ${e && e.message || e}` };
+        }
+    };
+    const isTransient = (res) => /timeout|too many requests|bad gateway|service unavailable|gateway timeout|network:/i
+        .test((res && res.description) || "");
+    const callWithRetry = async (method, body) => {
+        let res = await safeCall(method, body);
+        if (res && !res.ok && isTransient(res)) {
+            const waitMs = Math.min(((res.parameters && res.parameters.retry_after) || 1) * 1000, 3000);
+            await new Promise(r => setTimeout(r, waitMs));
+            res = await safeCall(method, body);
+        }
+        return res;
+    };
+    if (hasMedia) {
         const fromChatId = msg.reply_to_message ? msg.chat.id : quoted.chat?.id;
+        const captionText = (quoted.caption || "").trim();
+        const quoteText = (msg.quote && msg.quote.text || "").trim();
+        const caption = [label, quoteText ? `「${quoteText}」` : "", captionText]
+            .filter(Boolean).join("\n").slice(0, 1024);
         if (fromChatId && quoted.message_id) {
-            const captionText = (quoted.caption || "").trim();
             const body = {
                 chat_id: chatId,
                 from_chat_id: fromChatId,
                 message_id: quoted.message_id,
             };
             // 贴纸不支持 caption，带了会整条复制失败
-            if (!quoted.sticker) {
-                body.caption = captionText ? `${label}\n${captionText}`.slice(0, 1024) : label;
-            }
+            if (!quoted.sticker) body.caption = caption;
             if (threadId) body.message_thread_id = threadId;
-            const res = await tgCall(env, "copyMessage", body);
+            const res = await callWithRetry("copyMessage", body);
             if (res && res.ok) return;
-            // 复制失败（如源消息已删）则落回文字占位
+            errors.push(`copy: ${(res && res.description) || "unknown"}`);
+            Logger.warn('quoted_copy_failed', { description: res && res.description });
+        }
+        // copyMessage 失败（或外部引用无源 chat）时按 file_id 重发媒体本身
+        const cap = quoted.sticker ? undefined : caption;
+        const senders = [
+            ["sendPhoto", "photo", quoted.photo && quoted.photo[quoted.photo.length - 1].file_id],
+            ["sendVideo", "video", quoted.video && quoted.video.file_id],
+            ["sendDocument", "document", quoted.document && quoted.document.file_id],
+            ["sendVoice", "voice", quoted.voice && quoted.voice.file_id],
+            ["sendAudio", "audio", quoted.audio && quoted.audio.file_id],
+            ["sendAnimation", "animation", quoted.animation && quoted.animation.file_id],
+            ["sendSticker", "sticker", quoted.sticker && quoted.sticker.file_id],
+        ];
+        for (const [method, field, fileId] of senders) {
+            if (!fileId) continue;
+            const b = { chat_id: chatId, [field]: fileId };
+            if (cap) b.caption = cap;
+            if (threadId) b.message_thread_id = threadId;
+            const r2 = await callWithRetry(method, b);
+            if (r2 && r2.ok) return;
+            errors.push(`${method}: ${(r2 && r2.description) || "unknown"}`);
+            Logger.warn('quoted_resend_failed', { method, description: r2 && r2.description });
+        }
+        // 都失败（如源消息已删）则落回文字占位，并在话题里提醒管理员
+        if (failNotifyThreadId) {
+            await safeCall("sendMessage", {
+                chat_id: env.SUPERGROUP_ID,
+                message_thread_id: failNotifyThreadId,
+                text: `⚠️ [内部] 刚才引用的媒体没发过去给对方，只发了文字占位。报错：${errors.join(" | ").slice(0, 500)}`
+            });
         }
     }
     const context = quotedContext(msg);
@@ -589,7 +668,7 @@ async function sendQuotedContext(env, chatId, threadId, msg, label) {
     const clipped = context.length > 800 ? context.slice(0, 800) + "…" : context;
     const body = { chat_id: chatId, text: `${label}\n${clipped}` };
     if (threadId) body.message_thread_id = threadId;
-    await tgCall(env, "sendMessage", body);
+    await safeCall("sendMessage", body);
 }
 
 async function forwardToTopic(msg, userId, key, env, ctx) {
@@ -916,7 +995,7 @@ async function handleAdminReply(msg, env, ctx) {
   }
 
   // 转发管理员消息给用户
-  await sendQuotedContext(env, userId, undefined, msg, "↩️ 引用：");
+  await sendQuotedContext(env, userId, undefined, msg, "↩️ 引用：", threadId);
   if (msg.media_group_id) {
     await handleMediaGroup(msg, env, ctx, { direction: "t2p", targetChat: userId, threadId: undefined });
     return;
