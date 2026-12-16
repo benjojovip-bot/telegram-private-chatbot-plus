@@ -575,13 +575,21 @@ function describeQuotedMessage(m) {
     return "[一条消息]";
 }
 
+// 话题里的普通消息，Telegram 也会带 reply_to_message，指向话题根消息
+// (forum_topic_created / message_id == message_thread_id)——那不是引用。
+// 只有真的手动引用时才发引用上下文，没引用就直接发消息本身。
+function explicitQuotedMessage(msg) {
+    const q = msg.reply_to_message;
+    if (q && !q.forum_topic_created &&
+        Number(q.message_id) !== Number(msg.message_thread_id)) return q;
+    return msg.external_reply || null;
+}
+
 function quotedContext(msg) {
     // 选中一段文字引用回复时，Telegram 把选中的片段放在 msg.quote
     if (msg.quote && msg.quote.text) return msg.quote.text.trim();
-    // 普通引用回复：被引用的原消息在 msg.reply_to_message
-    if (msg.reply_to_message) return describeQuotedMessage(msg.reply_to_message);
-    // 引用其他聊天里的消息
-    if (msg.external_reply) return describeQuotedMessage(msg.external_reply);
+    const quoted = explicitQuotedMessage(msg);
+    if (quoted) return describeQuotedMessage(quoted);
     return null;
 }
 
@@ -592,7 +600,7 @@ async function sendQuotedContext(env, chatId, threadId, msg, label, failNotifyTh
     // 1) 带 msg.quote（选中文字/说明引用）时以前会跳过媒体只发文字，现在媒体照发，引用片段进 caption；
     // 2) copy / file_id 重发遇到超时、限速、5xx 等偶发失败自动重试一次，网络异常不再抛穿整个 webhook；
     // 3) 两条路都失败时，除了文字占位，还在话题里留一条内部提醒带具体报错，不用再去翻 Cloudflare Logs。
-    const quoted = msg.reply_to_message || msg.external_reply;
+    const quoted = explicitQuotedMessage(msg);
     const hasMedia = quoted && (quoted.photo || quoted.video || quoted.document ||
         quoted.voice || quoted.audio || quoted.sticker || quoted.animation);
     const errors = [];
@@ -615,7 +623,7 @@ async function sendQuotedContext(env, chatId, threadId, msg, label, failNotifyTh
         return res;
     };
     if (hasMedia) {
-        const fromChatId = msg.reply_to_message ? msg.chat.id : quoted.chat?.id;
+        const fromChatId = (msg.reply_to_message && quoted === msg.reply_to_message) ? msg.chat.id : quoted.chat?.id;
         const captionText = (quoted.caption || "").trim();
         const quoteText = (msg.quote && msg.quote.text || "").trim();
         const caption = [label, quoteText ? `「${quoteText}」` : "", captionText]
